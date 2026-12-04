@@ -1,0 +1,901 @@
+--// Delta Mobile Character Studio UI
+--// Polished Gradient GUI with Depth, Open/Close Animations, Reanimate & HRP Position Modes
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+--// Safe UI Parent (Delta / Mobile Executor compatible)
+local function getSafeGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			return hui
+		end
+	end
+	local okCore = pcall(function()
+		return CoreGui.Name
+	end)
+	if okCore then
+		return CoreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GuiParent = getSafeGuiParent()
+
+--// Remove previous instance if re-executed
+local existing = GuiParent:FindFirstChild("DeltaCharacterStudio")
+if existing then
+	existing:Destroy()
+end
+
+--// State
+local State = {
+	IsOpen = true,
+	ReanimateEnabled = false,
+	HrpDesyncEnabled = false,
+	HrpMode = "Current Angle Style", -- "Current Angle Style" | "In Void" | "Streamed"
+}
+
+local Connections = {
+	Reanimate = {},
+	HrpDesync = {},
+}
+
+local SavedRigData = {}
+local IntactBodyCFrame = nil
+
+--// Helper: Clear connection list
+local function clearConnections(list)
+	for _, conn in ipairs(list) do
+		if typeof(conn) == "RBXScriptConnection" and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(list)
+end
+
+--// =========================================================================
+--// FEATURE 1: REANIMATE & DEATH REASSEMBLE + DEFAULT ANIMATIONS
+--// =========================================================================
+local function snapshotRig(character)
+	table.clear(SavedRigData)
+	for _, desc in ipairs(character:GetDescendants()) do
+		if desc:IsA("Motor6D") then
+			SavedRigData[desc] = {
+				Name = desc.Name,
+				Parent = desc.Parent,
+				Part0 = desc.Part0,
+				Part1 = desc.Part1,
+				C0 = desc.C0,
+				C1 = desc.C1,
+			}
+		end
+	end
+end
+
+local function restoreDefaultAnimations(character)
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return end
+
+	-- Ensure Animator exists
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = humanoid
+	end
+
+	-- Re-enable or refresh default Animate script so character isn't stuck in idle/T-pose
+	local animateScript = character:FindFirstChild("Animate")
+	if animateScript and animateScript:IsA("LocalScript") then
+		animateScript.Disabled = true
+		task.defer(function()
+			if animateScript and animateScript.Parent then
+				animateScript.Disabled = false
+			end
+		end)
+	end
+
+	-- Ensure Humanoid can play movement states normally
+	humanoid.PlatformStand = false
+	humanoid.Sit = false
+	if humanoid:GetState() == Enum.HumanoidStateType.Dead or humanoid:GetState() == Enum.HumanoidStateType.Physics then
+		humanoid:ChangeState(Enum.HumanoidStateType.Running)
+	end
+end
+
+local function reassembleCharacter(character)
+	if not character or not character.Parent then return end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return end
+
+	humanoid.BreakJointsOnDeath = false
+
+	-- Rebuild or re-enable any broken/missing Motor6Ds
+	for motor, info in pairs(SavedRigData) do
+		if info.Parent and info.Parent.Parent and info.Part0 and info.Part1 then
+			if not motor or not motor.Parent then
+				local newMotor = Instance.new("Motor6D")
+				newMotor.Name = info.Name
+				newMotor.Part0 = info.Part0
+				newMotor.Part1 = info.Part1
+				newMotor.C0 = info.C0
+				newMotor.C1 = info.C1
+				newMotor.Parent = info.Parent
+				SavedRigData[newMotor] = info
+			else
+				motor.Part0 = info.Part0
+				motor.Part1 = info.Part1
+				motor.C0 = info.C0
+				motor.C1 = info.C1
+				motor.Enabled = true
+			end
+		end
+	end
+
+	-- Reset residual physics velocity on limbs so they snap cleanly into place
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.AssemblyLinearVelocity = Vector3.zero
+			part.AssemblyAngularVelocity = Vector3.zero
+			part.CanCollide = (part.Name == "Torso" or part.Name == "UpperTorso" or part.Name == "LowerTorso" or part.Name == "HumanoidRootPart")
+		end
+	end
+
+	restoreDefaultAnimations(character)
+end
+
+local function setupReanimateForCharacter(character)
+	if not State.ReanimateEnabled or not character then return end
+
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	if not humanoid then return end
+
+	humanoid.BreakJointsOnDeath = false
+	snapshotRig(character)
+	restoreDefaultAnimations(character)
+
+	-- Reassemble immediately on death
+	table.insert(Connections.Reanimate, humanoid.Died:Connect(function()
+		if not State.ReanimateEnabled then return end
+		task.wait(0.05)
+		reassembleCharacter(character)
+	end))
+
+	-- Guard against joints being removed or broken
+	table.insert(Connections.Reanimate, character.DescendantRemoving:Connect(function(desc)
+		if not State.ReanimateEnabled then return end
+		if desc:IsA("Motor6D") and SavedRigData[desc] then
+			task.defer(function()
+				if State.ReanimateEnabled and character.Parent then
+					reassembleCharacter(character)
+				end
+			end)
+		end
+	end))
+
+	-- Keep limbs & default animation active even at 0 health
+	table.insert(Connections.Reanimate, RunService.Heartbeat:Connect(function()
+		if not State.ReanimateEnabled or not character.Parent then return end
+		if humanoid.Health <= 0 then
+			humanoid.BreakJointsOnDeath = false
+			if humanoid:GetState() == Enum.HumanoidStateType.Dead then
+				humanoid:ChangeState(Enum.HumanoidStateType.Running)
+			end
+		end
+	end))
+end
+
+local function setReanimate(enabled)
+	State.ReanimateEnabled = enabled
+	clearConnections(Connections.Reanimate)
+
+	local character = LocalPlayer.Character
+	if enabled then
+		if character then
+			setupReanimateForCharacter(character)
+		end
+		table.insert(Connections.Reanimate, LocalPlayer.CharacterAdded:Connect(function(newChar)
+			if State.ReanimateEnabled then
+				setupReanimateForCharacter(newChar)
+			end
+		end))
+	else
+		if character then
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+			if humanoid then
+				humanoid.BreakJointsOnDeath = true
+			end
+		end
+	end
+end
+
+--// =========================================================================
+--// FEATURE 2: HUMANOIDROOTPART POSITION / DESYNC (BODY INTACT)
+--// =========================================================================
+local function getRootJoint(character)
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return nil end
+
+	-- R6: RootJoint inside HumanoidRootPart
+	local r6Joint = hrp:FindFirstChild("RootJoint")
+	if r6Joint and r6Joint:IsA("Motor6D") then
+		return r6Joint
+	end
+
+	-- R15: Root inside LowerTorso
+	local lowerTorso = character:FindFirstChild("LowerTorso")
+	if lowerTorso then
+		local r15Joint = lowerTorso:FindFirstChild("Root")
+		if r15Joint and r15Joint:IsA("Motor6D") then
+			return r15Joint
+		end
+	end
+
+	return nil
+end
+
+local function getBodyAnchorPart(character)
+	return character:FindFirstChild("Torso") or character:FindFirstChild("LowerTorso") or character:FindFirstChild("UpperTorso")
+end
+
+local function stopHrpDesync()
+	clearConnections(Connections.HrpDesync)
+
+	local character = LocalPlayer.Character
+	if character then
+		local hrp = character:FindFirstChild("HumanoidRootPart")
+		local bodyPart = getBodyAnchorPart(character)
+		local rootJoint = getRootJoint(character)
+
+		if hrp and bodyPart and IntactBodyCFrame then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+			hrp.CFrame = bodyPart.CFrame
+		end
+		if rootJoint then
+			rootJoint.Enabled = true
+		end
+	end
+	IntactBodyCFrame = nil
+end
+
+local function startHrpDesync()
+	clearConnections(Connections.HrpDesync)
+
+	local character = LocalPlayer.Character
+	if not character then return end
+
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	local bodyPart = getBodyAnchorPart(character)
+	if not hrp or not bodyPart then return end
+
+	IntactBodyCFrame = bodyPart.CFrame
+
+	table.insert(Connections.HrpDesync, RunService.Heartbeat:Connect(function()
+		if not State.HrpDesyncEnabled then return end
+		local char = LocalPlayer.Character
+		if not char or not char.Parent then return end
+
+		local root = char:FindFirstChild("HumanoidRootPart")
+		local torso = getBodyAnchorPart(char)
+		local rootJoint = getRootJoint(char)
+		if not root or not torso then return end
+
+		if State.HrpMode == "Current Angle Style" then
+			-- Default / Normal version: keep RootJoint enabled and body synced with HRP
+			if rootJoint and not rootJoint.Enabled then
+				rootJoint.Enabled = true
+			end
+			IntactBodyCFrame = torso.CFrame
+			return
+		end
+
+		-- Detach RootJoint so moving HRP does not pull the intact body
+		if rootJoint and rootJoint.Enabled then
+			IntactBodyCFrame = torso.CFrame
+			rootJoint.Enabled = false
+		end
+
+		if not IntactBodyCFrame then
+			IntactBodyCFrame = torso.CFrame
+		end
+
+		-- Hold intact body at its exact spot without following HRP
+		torso.CFrame = IntactBodyCFrame
+		torso.AssemblyLinearVelocity = Vector3.zero
+		torso.AssemblyAngularVelocity = Vector3.zero
+
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+
+		if State.HrpMode == "In Void" then
+			local safeVoidY = (workspace.FallenPartsDestroyHeight or -500) + 25
+			root.CFrame = CFrame.new(IntactBodyCFrame.Position.X, safeVoidY, IntactBodyCFrame.Position.Z)
+		elseif State.HrpMode == "Streamed" then
+			root.CFrame = CFrame.new(95000, 50000, 95000)
+		end
+	end))
+end
+
+local function setHrpDesync(enabled)
+	State.HrpDesyncEnabled = enabled
+	if enabled then
+		startHrpDesync()
+	else
+		stopHrpDesync()
+	end
+end
+
+--// =========================================================================
+--// POLISHED GRADIENT MOBILE UI (DEPTH, SHADOWS, TWEEN ANIMATIONS & EFFECTS)
+--// =========================================================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "DeltaCharacterStudio"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = GuiParent
+
+--// Floating Pill Button (Open/Close Toggle for Mobile)
+local FloatingBtn = Instance.new("TextButton")
+FloatingBtn.Name = "TogglePill"
+FloatingBtn.Size = UDim2.fromOffset(108, 38)
+FloatingBtn.Position = UDim2.new(0, 18, 0.16, 0)
+FloatingBtn.BackgroundColor3 = Color3.fromRGB(22, 24, 38)
+FloatingBtn.Text = "✦  STUDIO"
+FloatingBtn.Font = Enum.Font.GothamBold
+FloatingBtn.TextSize = 13
+FloatingBtn.TextColor3 = Color3.fromRGB(240, 244, 255)
+FloatingBtn.AutoButtonColor = false
+FloatingBtn.ZIndex = 20
+FloatingBtn.Parent = ScreenGui
+
+local PillCorner = Instance.new("UICorner")
+PillCorner.CornerRadius = UDim.new(1, 0)
+PillCorner.Parent = FloatingBtn
+
+local PillGradient = Instance.new("UIGradient")
+PillGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(72, 61, 189)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(32, 138, 210)),
+})
+PillGradient.Rotation = 35
+PillGradient.Parent = FloatingBtn
+
+local PillStroke = Instance.new("UIStroke")
+PillStroke.Thickness = 1.5
+PillStroke.Color = Color3.fromRGB(165, 190, 255)
+PillStroke.Transparency = 0.35
+PillStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+PillStroke.Parent = FloatingBtn
+
+local PillScale = Instance.new("UIScale")
+PillScale.Scale = 1
+PillScale.Parent = FloatingBtn
+
+--// Main Window Container (Drop Shadow + Depth Layer)
+local MainWrapper = Instance.new("Frame")
+MainWrapper.Name = "MainWrapper"
+MainWrapper.Size = UDim2.fromOffset(336, 376)
+MainWrapper.Position = UDim2.new(0.5, 0, 0.5, 0)
+MainWrapper.AnchorPoint = Vector2.new(0.5, 0.5)
+MainWrapper.BackgroundTransparency = 1
+MainWrapper.ZIndex = 10
+MainWrapper.Parent = ScreenGui
+
+local WindowScale = Instance.new("UIScale")
+WindowScale.Scale = 1
+WindowScale.Parent = MainWrapper
+
+--// Soft Ambient Depth Shadow
+local ShadowFrame = Instance.new("Frame")
+ShadowFrame.Name = "DepthShadow"
+ShadowFrame.Size = UDim2.new(1, 20, 1, 22)
+ShadowFrame.Position = UDim2.new(0.5, 0, 0.5, 6)
+ShadowFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+ShadowFrame.BackgroundColor3 = Color3.fromRGB(4, 5, 12)
+ShadowFrame.BackgroundTransparency = 0.42
+ShadowFrame.ZIndex = 8
+ShadowFrame.Parent = MainWrapper
+
+local ShadowCorner = Instance.new("UICorner")
+ShadowCorner.CornerRadius = UDim.new(0, 22)
+ShadowCorner.Parent = ShadowFrame
+
+--// CanvasGroup for smooth fade + clip animations
+local MainCard = Instance.new("CanvasGroup")
+MainCard.Name = "MainCard"
+MainCard.Size = UDim2.fromScale(1, 1)
+MainCard.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+MainCard.BorderSizePixel = 0
+MainCard.GroupTransparency = 0
+MainCard.ZIndex = 10
+MainCard.Parent = MainWrapper
+
+local CardCorner = Instance.new("UICorner")
+CardCorner.CornerRadius = UDim.new(0, 18)
+CardCorner.Parent = MainCard
+
+--// Rich Layered Background Gradient
+local CardGradient = Instance.new("UIGradient")
+CardGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 22, 38)),
+	ColorSequenceKeypoint.new(0.55, Color3.fromRGB(14, 16, 28)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 18, 42)),
+})
+CardGradient.Rotation = 135
+CardGradient.Parent = MainCard
+
+--// Glowing Rim-Light Border
+local CardStroke = Instance.new("UIStroke")
+CardStroke.Thickness = 1.6
+CardStroke.Color = Color3.fromRGB(255, 255, 255)
+CardStroke.Transparency = 0.2
+CardStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+CardStroke.Parent = MainCard
+
+local StrokeGradient = Instance.new("UIGradient")
+StrokeGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(110, 140, 255)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(45, 50, 82)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(56, 210, 235)),
+})
+StrokeGradient.Rotation = 45
+StrokeGradient.Parent = CardStroke
+
+--// Header Bar (Draggable Handle)
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Size = UDim2.new(1, 0, 0, 58)
+Header.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+Header.BorderSizePixel = 0
+Header.ZIndex = 12
+Header.Parent = MainCard
+
+local HeaderGradient = Instance.new("UIGradient")
+HeaderGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(55, 48, 130)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(24, 34, 66)),
+})
+HeaderGradient.Rotation = 25
+HeaderGradient.Parent = Header
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -66, 0, 24)
+TitleLabel.Position = UDim2.fromOffset(16, 10)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "CHARACTER STUDIO"
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 15
+TitleLabel.TextColor3 = Color3.fromRGB(245, 248, 255)
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.ZIndex = 13
+TitleLabel.Parent = Header
+
+local SubtitleLabel = Instance.new("TextLabel")
+SubtitleLabel.Size = UDim2.new(1, -66, 0, 16)
+SubtitleLabel.Position = UDim2.fromOffset(16, 33)
+SubtitleLabel.BackgroundTransparency = 1
+SubtitleLabel.Text = "Delta Mobile  •  Rig & HRP Control"
+SubtitleLabel.Font = Enum.Font.GothamMedium
+SubtitleLabel.TextSize = 11
+SubtitleLabel.TextColor3 = Color3.fromRGB(162, 184, 235)
+SubtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+SubtitleLabel.ZIndex = 13
+SubtitleLabel.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Name = "CloseBtn"
+CloseBtn.Size = UDim2.fromOffset(30, 30)
+CloseBtn.Position = UDim2.new(1, -14, 0.5, 0)
+CloseBtn.AnchorPoint = Vector2.new(1, 0.5)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.BackgroundTransparency = 0.88
+CloseBtn.Text = "✕"
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 14
+CloseBtn.TextColor3 = Color3.fromRGB(235, 240, 255)
+CloseBtn.AutoButtonColor = false
+CloseBtn.ZIndex = 14
+CloseBtn.Parent = Header
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(1, 0)
+CloseCorner.Parent = CloseBtn
+
+--// Content Area
+local Content = Instance.new("ScrollingFrame")
+Content.Name = "Content"
+Content.Size = UDim2.new(1, -24, 1, -72)
+Content.Position = UDim2.fromOffset(12, 64)
+Content.BackgroundTransparency = 1
+Content.ScrollBarThickness = 3
+Content.ScrollBarImageColor3 = Color3.fromRGB(100, 145, 255)
+Content.CanvasSize = UDim2.fromOffset(0, 0)
+Content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Content.BorderSizePixel = 0
+Content.ZIndex = 11
+Content.Parent = MainCard
+
+local ContentLayout = Instance.new("UIListLayout")
+ContentLayout.Padding = UDim.new(0, 12)
+ContentLayout.SortOrder = Enum.SortOrder.LayoutOrder
+ContentLayout.Parent = Content
+
+--// Helper: Ripple Effect on Click/Tap
+local function playRipple(parentFrame)
+	local ripple = Instance.new("Frame")
+	ripple.Size = UDim2.fromOffset(10, 10)
+	ripple.Position = UDim2.fromScale(0.5, 0.5)
+	ripple.AnchorPoint = Vector2.new(0.5, 0.5)
+	ripple.BackgroundColor3 = Color3.fromRGB(160, 200, 255)
+	ripple.BackgroundTransparency = 0.65
+	ripple.ZIndex = parentFrame.ZIndex + 5
+	ripple.Parent = parentFrame
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = ripple
+
+	local tween = TweenService:Create(ripple, TweenInfo.new(0.38, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = UDim2.fromOffset(260, 260),
+		BackgroundTransparency = 1,
+	})
+	tween:Play()
+	tween.Completed:Connect(function()
+		ripple:Destroy()
+	end)
+end
+
+--// Helper: Create Polished Toggle Card
+local function createToggleCard(order, title, description, callback)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, 74)
+	card.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	card.ClipsDescendants = true
+	card.LayoutOrder = order
+	card.ZIndex = 12
+	card.Parent = Content
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 14)
+	corner.Parent = card
+
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 34, 56)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 25, 42)),
+	})
+	grad.Rotation = 90
+	grad.Parent = card
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1.2
+	stroke.Color = Color3.fromRGB(70, 82, 130)
+	stroke.Transparency = 0.4
+	stroke.Parent = card
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Size = UDim2.new(1, -82, 0, 22)
+	titleLbl.Position = UDim2.fromOffset(14, 12)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Text = title
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13.5
+	titleLbl.TextColor3 = Color3.fromRGB(240, 244, 255)
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.ZIndex = 13
+	titleLbl.Parent = card
+
+	local descLbl = Instance.new("TextLabel")
+	descLbl.Size = UDim2.new(1, -82, 0, 30)
+	descLbl.Position = UDim2.fromOffset(14, 34)
+	descLbl.BackgroundTransparency = 1
+	descLbl.Text = description
+	descLbl.Font = Enum.Font.Gotham
+	descLbl.TextSize = 11
+	descLbl.TextWrapped = true
+	descLbl.TextColor3 = Color3.fromRGB(158, 170, 205)
+	descLbl.TextXAlignment = Enum.TextXAlignment.Left
+	descLbl.TextYAlignment = Enum.TextYAlignment.Top
+	descLbl.ZIndex = 13
+	descLbl.Parent = card
+
+	-- Switch Track
+	local switchTrack = Instance.new("Frame")
+	switchTrack.Size = UDim2.fromOffset(50, 26)
+	switchTrack.Position = UDim2.new(1, -14, 0.5, 0)
+	switchTrack.AnchorPoint = Vector2.new(1, 0.5)
+	switchTrack.BackgroundColor3 = Color3.fromRGB(48, 52, 78)
+	switchTrack.ZIndex = 13
+	switchTrack.Parent = card
+
+	local trackCorner = Instance.new("UICorner")
+	trackCorner.CornerRadius = UDim.new(1, 0)
+	trackCorner.Parent = switchTrack
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(20, 20)
+	knob.Position = UDim2.new(0, 3, 0.5, 0)
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.BackgroundColor3 = Color3.fromRGB(220, 226, 245)
+	knob.ZIndex = 14
+	knob.Parent = switchTrack
+
+	local knobCorner = Instance.new("UICorner")
+	knobCorner.CornerRadius = UDim.new(1, 0)
+	knobCorner.Parent = knob
+
+	local hitBtn = Instance.new("TextButton")
+	hitBtn.Size = UDim2.fromScale(1, 1)
+	hitBtn.BackgroundTransparency = 1
+	hitBtn.Text = ""
+	hitBtn.ZIndex = 15
+	hitBtn.Parent = card
+
+	local isOn = false
+	hitBtn.MouseButton1Click:Connect(function()
+		isOn = not isOn
+		playRipple(card)
+
+		local trackColor = isOn and Color3.fromRGB(64, 156, 255) or Color3.fromRGB(48, 52, 78)
+		local knobPos = isOn and UDim2.new(1, -23, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+		local strokeColor = isOn and Color3.fromRGB(95, 185, 255) or Color3.fromRGB(70, 82, 130)
+
+		TweenService:Create(switchTrack, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			BackgroundColor3 = trackColor,
+		}):Play()
+		TweenService:Create(knob, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Position = knobPos,
+		}):Play()
+		TweenService:Create(stroke, TweenInfo.new(0.22), {
+			Color = strokeColor,
+			Transparency = isOn and 0.1 or 0.4,
+		}):Play()
+
+		callback(isOn)
+	end)
+
+	return card
+end
+
+--// Toggle 1: Reanimate & Reassemble
+createToggleCard(
+	1,
+	"Reanimate & Reassemble",
+	"Keeps limbs assembled on death and restores default animations.",
+	function(enabled)
+		setReanimate(enabled)
+	end
+)
+
+--// Toggle 2: HumanoidRootPart Position Desync
+createToggleCard(
+	2,
+	"HRP Position Control",
+	"Moves HumanoidRootPart while keeping your body intact in place.",
+	function(enabled)
+		setHrpDesync(enabled)
+	end
+)
+
+--// HRP Mode Selector Card (In Void | Streamed | Current Angle Style)
+local ModeCard = Instance.new("Frame")
+ModeCard.Size = UDim2.new(1, 0, 0, 108)
+ModeCard.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+ModeCard.LayoutOrder = 3
+ModeCard.ZIndex = 12
+ModeCard.Parent = Content
+
+local ModeCorner = Instance.new("UICorner")
+ModeCorner.CornerRadius = UDim.new(0, 14)
+ModeCorner.Parent = ModeCard
+
+local ModeGradient = Instance.new("UIGradient")
+ModeGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(28, 32, 52)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 22, 38)),
+})
+ModeGradient.Rotation = 90
+ModeGradient.Parent = ModeCard
+
+local ModeStroke = Instance.new("UIStroke")
+ModeStroke.Thickness = 1.2
+ModeStroke.Color = Color3.fromRGB(70, 82, 130)
+ModeStroke.Transparency = 0.4
+ModeStroke.Parent = ModeCard
+
+local ModeHeader = Instance.new("TextLabel")
+ModeHeader.Size = UDim2.new(1, -24, 0, 20)
+ModeHeader.Position = UDim2.fromOffset(14, 10)
+ModeHeader.BackgroundTransparency = 1
+ModeHeader.Text = "HUMANOID PART MODE"
+ModeHeader.Font = Enum.Font.GothamBold
+ModeHeader.TextSize = 11.5
+ModeHeader.TextColor3 = Color3.fromRGB(165, 185, 235)
+ModeHeader.TextXAlignment = Enum.TextXAlignment.Left
+ModeHeader.ZIndex = 13
+ModeHeader.Parent = ModeCard
+
+local ModeButtonsContainer = Instance.new("Frame")
+ModeButtonsContainer.Size = UDim2.new(1, -24, 0, 62)
+ModeButtonsContainer.Position = UDim2.fromOffset(12, 36)
+ModeButtonsContainer.BackgroundTransparency = 1
+ModeButtonsContainer.ZIndex = 13
+ModeButtonsContainer.Parent = ModeCard
+
+local ModeGrid = Instance.new("UIGridLayout")
+ModeGrid.CellSize = UDim2.new(0.315, 0, 1, 0)
+ModeGrid.CellPadding = UDim2.fromOffset(7, 0)
+ModeGrid.HorizontalAlignment = Enum.HorizontalAlignment.Center
+ModeGrid.SortOrder = Enum.SortOrder.LayoutOrder
+ModeGrid.Parent = ModeButtonsContainer
+
+local modeOptions = {
+	{ Name = "Current Angle Style", Short = "Current\nAngle" },
+	{ Name = "In Void", Short = "In\nVoid" },
+	{ Name = "Streamed", Short = "Streamed\nFar" },
+}
+
+local modeButtons = {}
+
+local function refreshModeButtons()
+	for name, data in pairs(modeButtons) do
+		local selected = (State.HrpMode == name)
+		TweenService:Create(data.Button, TweenInfo.new(0.22, Enum.EasingStyle.Quad), {
+			BackgroundColor3 = selected and Color3.fromRGB(58, 130, 246) or Color3.fromRGB(36, 40, 64),
+		}):Play()
+		TweenService:Create(data.Stroke, TweenInfo.new(0.22), {
+			Color = selected and Color3.fromRGB(145, 205, 255) or Color3.fromRGB(68, 76, 115),
+			Transparency = selected and 0.1 or 0.5,
+		}):Play()
+		data.Button.TextColor3 = selected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(185, 195, 225)
+	end
+end
+
+for idx, opt in ipairs(modeOptions) do
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromScale(1, 1)
+	btn.BackgroundColor3 = Color3.fromRGB(36, 40, 64)
+	btn.Text = opt.Short
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11.5
+	btn.TextColor3 = Color3.fromRGB(185, 195, 225)
+	btn.AutoButtonColor = false
+	btn.ClipsDescendants = true
+	btn.LayoutOrder = idx
+	btn.ZIndex = 14
+	btn.Parent = ModeButtonsContainer
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1.2
+	stroke.Color = Color3.fromRGB(68, 76, 115)
+	stroke.Transparency = 0.5
+	stroke.Parent = btn
+
+	modeButtons[opt.Name] = { Button = btn, Stroke = stroke }
+
+	btn.MouseButton1Click:Connect(function()
+		State.HrpMode = opt.Name
+		playRipple(btn)
+		refreshModeButtons()
+	end)
+end
+
+refreshModeButtons()
+
+--// =========================================================================
+--// OPEN / CLOSE ANIMATIONS & MOBILE TOUCH DRAGGING
+--// =========================================================================
+local isAnimating = false
+
+local function setGuiOpen(openState)
+	if isAnimating or State.IsOpen == openState then return end
+	isAnimating = true
+	State.IsOpen = openState
+
+	if openState then
+		MainWrapper.Visible = true
+		WindowScale.Scale = 0.84
+		MainCard.GroupTransparency = 1
+		ShadowFrame.BackgroundTransparency = 1
+
+		local t1 = TweenService:Create(WindowScale, TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+			Scale = 1,
+		})
+		local t2 = TweenService:Create(MainCard, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			GroupTransparency = 0,
+		})
+		local t3 = TweenService:Create(ShadowFrame, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			BackgroundTransparency = 0.42,
+		})
+		t1:Play()
+		t2:Play()
+		t3:Play()
+		t1.Completed:Wait()
+	else
+		local t1 = TweenService:Create(WindowScale, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+			Scale = 0.86,
+		})
+		local t2 = TweenService:Create(MainCard, TweenInfo.new(0.20, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+			GroupTransparency = 1,
+		})
+		local t3 = TweenService:Create(ShadowFrame, TweenInfo.new(0.20, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+			BackgroundTransparency = 1,
+		})
+		t1:Play()
+		t2:Play()
+		t3:Play()
+		t1.Completed:Wait()
+		MainWrapper.Visible = false
+	end
+
+	isAnimating = false
+end
+
+CloseBtn.MouseButton1Click:Connect(function()
+	setGuiOpen(false)
+end)
+
+FloatingBtn.MouseButton1Click:Connect(function()
+	TweenService:Create(PillScale, TweenInfo.new(0.1, Enum.EasingStyle.Quad), { Scale = 0.92 }):Play()
+	task.delay(0.1, function()
+		TweenService:Create(PillScale, TweenInfo.new(0.16, Enum.EasingStyle.Back), { Scale = 1 }):Play()
+	end)
+	setGuiOpen(not State.IsOpen)
+end)
+
+--// Mobile Touch + Mouse Dragging Helper
+local function makeDraggable(handle, target)
+	local dragging = false
+	local dragStart, startPos
+
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+makeDraggable(Header, MainWrapper)
+makeDraggable(FloatingBtn, FloatingBtn)
+
+--// Initial Open Entrance Animation
+WindowScale.Scale = 0.84
+MainCard.GroupTransparency = 1
+ShadowFrame.BackgroundTransparency = 1
+task.defer(function()
+	TweenService:Create(WindowScale, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+	TweenService:Create(MainCard, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { GroupTransparency = 0 }):Play()
+	TweenService:Create(ShadowFrame, TweenInfo.new(0.30, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.42 }):Play()
+end)
