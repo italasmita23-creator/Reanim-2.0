@@ -1,0 +1,909 @@
+--// Polished 3-Pane Gradient Mobile UI (Sidebar Presets + Line-Numbered Editor + Action Grid)
+--// Clean modular template with depth, animated rim-light, icons, and open/close transitions
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+--// Safe UI Parent
+local function getSafeGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			return hui
+		end
+	end
+	local okCore = pcall(function()
+		return CoreGui.Name
+	end)
+	if okCore then
+		return CoreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GuiParent = getSafeGuiParent()
+
+--// Remove previous instance if re-executed
+local existing = GuiParent:FindFirstChild("ActionStudio3Pane")
+if existing then
+	existing:Destroy()
+end
+
+--// =========================================================================
+--// CONFIGURATION & PRESET STORAGE
+--// =========================================================================
+local Config = {
+	Title = "ACTION STUDIO",
+	Subtitle = "Preset & Script Panel",
+	RemoteFolder = ReplicatedStorage,
+	RemoteName = "YourRemoteEvent",
+}
+
+local Presets = {
+	{
+		Name = "Preset 1",
+		Code = [[-- Configured RemoteEvent Example
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Remote = ReplicatedStorage:WaitForChild("YourRemoteEvent")
+Remote:FireServer("ActionName")]],
+	},
+	{
+		Name = "Ping Action",
+		Code = [[-- Ping Payload Example
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Remote = ReplicatedStorage:WaitForChild("YourRemoteEvent")
+Remote:FireServer("Ping", os.clock())]],
+	},
+}
+
+local SelectedIndex = 1
+local TextWrappedEnabled = true
+
+local function getTargetRemote()
+	local remote = Config.RemoteFolder:FindFirstChild(Config.RemoteName, true)
+	if remote and remote:IsA("RemoteEvent") then
+		return remote
+	end
+	return nil
+end
+
+local function triggerConfiguredRemote(payloadText)
+	local remote = getTargetRemote()
+	if remote then
+		remote:FireServer(payloadText)
+		return true
+	else
+		warn(("[ActionStudio] RemoteEvent '%s' not found in ReplicatedStorage."):format(Config.RemoteName))
+		return false
+	end
+end
+
+--// =========================================================================
+--// SCREEN GUI & FLOATING PILL
+--// =========================================================================
+local State = {
+	IsOpen = true,
+}
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ActionStudio3Pane"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = GuiParent
+
+local FloatingBtn = Instance.new("TextButton")
+FloatingBtn.Name = "TogglePill"
+FloatingBtn.Size = UDim2.fromOffset(116, 36)
+FloatingBtn.Position = UDim2.new(0, 18, 0.16, 0)
+FloatingBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+FloatingBtn.Text = ""
+FloatingBtn.AutoButtonColor = false
+FloatingBtn.ZIndex = 20
+FloatingBtn.Parent = ScreenGui
+
+local PillCorner = Instance.new("UICorner")
+PillCorner.CornerRadius = UDim.new(1, 0)
+PillCorner.Parent = FloatingBtn
+
+local PillGradient = Instance.new("UIGradient")
+PillGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(78, 70, 210)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(36, 152, 226)),
+})
+PillGradient.Rotation = 35
+PillGradient.Parent = FloatingBtn
+
+local PillStroke = Instance.new("UIStroke")
+PillStroke.Thickness = 1.5
+PillStroke.Color = Color3.fromRGB(165, 195, 255)
+PillStroke.Transparency = 0.25
+PillStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+PillStroke.Parent = FloatingBtn
+
+local PillScale = Instance.new("UIScale")
+PillScale.Scale = 1
+PillScale.Parent = FloatingBtn
+
+local PillIcon = Instance.new("TextLabel")
+PillIcon.Size = UDim2.fromOffset(22, 22)
+PillIcon.Position = UDim2.new(0, 11, 0.5, 0)
+PillIcon.AnchorPoint = Vector2.new(0, 0.5)
+PillIcon.BackgroundTransparency = 1
+PillIcon.Text = "✦"
+PillIcon.Font = Enum.Font.GothamBold
+PillIcon.TextSize = 15
+PillIcon.TextColor3 = Color3.fromRGB(190, 235, 255)
+PillIcon.ZIndex = 21
+PillIcon.Parent = FloatingBtn
+
+local PillText = Instance.new("TextLabel")
+PillText.Size = UDim2.new(1, -38, 1, 0)
+PillText.Position = UDim2.fromOffset(33, 0)
+PillText.BackgroundTransparency = 1
+PillText.Text = "STUDIO"
+PillText.Font = Enum.Font.GothamBold
+PillText.TextSize = 12.5
+PillText.TextColor3 = Color3.fromRGB(248, 250, 255)
+PillText.TextXAlignment = Enum.TextXAlignment.Left
+PillText.ZIndex = 21
+PillText.Parent = FloatingBtn
+
+--// Responsive Mobile Scale Helper
+local function getTargetWindowScale()
+	local cam = workspace.CurrentCamera
+	if not cam then return 1 end
+	local viewY = cam.ViewportSize.Y
+	local viewX = cam.ViewportSize.X
+	local scaleY = (viewY > 0 and viewY < 300) and (viewY - 20) / 280 or 1
+	local scaleX = (viewX > 0 and viewX < 530) and (viewX - 20) / 500 or 1
+	return math.clamp(math.min(scaleX, scaleY), 0.68, 1)
+end
+
+--// Main 3-Pane Horizontal Window
+local MainWrapper = Instance.new("Frame")
+MainWrapper.Name = "MainWrapper"
+MainWrapper.Size = UDim2.fromOffset(496, 272)
+MainWrapper.Position = UDim2.new(0.5, 0, 0.5, 0)
+MainWrapper.AnchorPoint = Vector2.new(0.5, 0.5)
+MainWrapper.BackgroundTransparency = 1
+MainWrapper.ZIndex = 10
+MainWrapper.Parent = ScreenGui
+
+local WindowScale = Instance.new("UIScale")
+WindowScale.Scale = getTargetWindowScale()
+WindowScale.Parent = MainWrapper
+
+local ShadowFrame = Instance.new("Frame")
+ShadowFrame.Name = "DepthShadow"
+ShadowFrame.Size = UDim2.new(1, 20, 1, 22)
+ShadowFrame.Position = UDim2.new(0.5, 0, 0.5, 6)
+ShadowFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+ShadowFrame.BackgroundColor3 = Color3.fromRGB(4, 6, 14)
+ShadowFrame.BackgroundTransparency = 0.45
+ShadowFrame.ZIndex = 8
+ShadowFrame.Parent = MainWrapper
+
+local ShadowCorner = Instance.new("UICorner")
+ShadowCorner.CornerRadius = UDim.new(0, 20)
+ShadowCorner.Parent = ShadowFrame
+
+local MainCard = Instance.new("CanvasGroup")
+MainCard.Name = "MainCard"
+MainCard.Size = UDim2.fromScale(1, 1)
+MainCard.BackgroundTransparency = 1
+MainCard.GroupColor3 = Color3.fromRGB(255, 255, 255)
+MainCard.GroupTransparency = 0
+MainCard.BorderSizePixel = 0
+MainCard.ZIndex = 10
+MainCard.Parent = MainWrapper
+
+local CardCorner = Instance.new("UICorner")
+CardCorner.CornerRadius = UDim.new(0, 16)
+CardCorner.Parent = MainCard
+
+local CardBackground = Instance.new("Frame")
+CardBackground.Name = "CardBackground"
+CardBackground.Size = UDim2.fromScale(1, 1)
+CardBackground.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+CardBackground.BorderSizePixel = 0
+CardBackground.ZIndex = 10
+CardBackground.Parent = MainCard
+
+local BgCorner = Instance.new("UICorner")
+BgCorner.CornerRadius = UDim.new(0, 16)
+BgCorner.Parent = CardBackground
+
+local CardGradient = Instance.new("UIGradient")
+CardGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(26, 30, 52)),
+	ColorSequenceKeypoint.new(0.55, Color3.fromRGB(18, 21, 36)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(28, 24, 54)),
+})
+CardGradient.Rotation = 135
+CardGradient.Parent = CardBackground
+
+local CardStroke = Instance.new("UIStroke")
+CardStroke.Thickness = 1.7
+CardStroke.Color = Color3.fromRGB(255, 255, 255)
+CardStroke.Transparency = 0.2
+CardStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+CardStroke.Parent = CardBackground
+
+local StrokeGradient = Instance.new("UIGradient")
+StrokeGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(120, 155, 255)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(58, 66, 110)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(64, 220, 245)),
+})
+StrokeGradient.Rotation = 45
+StrokeGradient.Parent = CardStroke
+
+--// =========================================================================
+--// HEADER BAR
+--// =========================================================================
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Size = UDim2.new(1, 0, 0, 42)
+Header.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+Header.BorderSizePixel = 0
+Header.ZIndex = 12
+Header.Parent = MainCard
+
+local HeaderGradient = Instance.new("UIGradient")
+HeaderGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(72, 64, 168)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(32, 48, 92)),
+})
+HeaderGradient.Rotation = 25
+HeaderGradient.Parent = Header
+
+local HeaderBadge = Instance.new("Frame")
+HeaderBadge.Size = UDim2.fromOffset(26, 26)
+HeaderBadge.Position = UDim2.new(0, 10, 0.5, 0)
+HeaderBadge.AnchorPoint = Vector2.new(0, 0.5)
+HeaderBadge.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+HeaderBadge.ZIndex = 13
+HeaderBadge.Parent = Header
+
+local BadgeCorner = Instance.new("UICorner")
+BadgeCorner.CornerRadius = UDim.new(0, 8)
+BadgeCorner.Parent = HeaderBadge
+
+local BadgeGradient = Instance.new("UIGradient")
+BadgeGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(95, 165, 255)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(125, 95, 255)),
+})
+BadgeGradient.Rotation = 45
+BadgeGradient.Parent = HeaderBadge
+
+local BadgeIcon = Instance.new("TextLabel")
+BadgeIcon.Size = UDim2.fromScale(1, 1)
+BadgeIcon.BackgroundTransparency = 1
+BadgeIcon.Text = "⚡"
+BadgeIcon.Font = Enum.Font.GothamBold
+BadgeIcon.TextSize = 13
+BadgeIcon.TextColor3 = Color3.fromRGB(255, 255, 255)
+BadgeIcon.ZIndex = 14
+BadgeIcon.Parent = HeaderBadge
+
+local BadgeScale = Instance.new("UIScale")
+BadgeScale.Scale = 1
+BadgeScale.Parent = HeaderBadge
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -100, 0, 16)
+TitleLabel.Position = UDim2.fromOffset(44, 6)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = Config.Title
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 13
+TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.ZIndex = 13
+TitleLabel.Parent = Header
+
+local SubtitleLabel = Instance.new("TextLabel")
+SubtitleLabel.Size = UDim2.new(1, -100, 0, 13)
+SubtitleLabel.Position = UDim2.fromOffset(44, 23)
+SubtitleLabel.BackgroundTransparency = 1
+SubtitleLabel.Text = Config.Subtitle
+SubtitleLabel.Font = Enum.Font.GothamMedium
+SubtitleLabel.TextSize = 10
+SubtitleLabel.TextColor3 = Color3.fromRGB(185, 208, 255)
+SubtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+SubtitleLabel.ZIndex = 13
+SubtitleLabel.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Name = "CloseBtn"
+CloseBtn.Size = UDim2.fromOffset(24, 24)
+CloseBtn.Position = UDim2.new(1, -10, 0.5, 0)
+CloseBtn.AnchorPoint = Vector2.new(1, 0.5)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.BackgroundTransparency = 0.85
+CloseBtn.Text = "✕"
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 12
+CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.AutoButtonColor = false
+CloseBtn.ZIndex = 14
+CloseBtn.Parent = Header
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(1, 0)
+CloseCorner.Parent = CloseBtn
+
+--// Helper: Ripple & Bounce Effects
+local function playRipple(parentFrame)
+	local ripple = Instance.new("Frame")
+	ripple.Size = UDim2.fromOffset(8, 8)
+	ripple.Position = UDim2.fromScale(0.5, 0.5)
+	ripple.AnchorPoint = Vector2.new(0.5, 0.5)
+	ripple.BackgroundColor3 = Color3.fromRGB(165, 210, 255)
+	ripple.BackgroundTransparency = 0.55
+	ripple.ZIndex = parentFrame.ZIndex + 5
+	ripple.Parent = parentFrame
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = ripple
+
+	local tween = TweenService:Create(ripple, TweenInfo.new(0.32, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = UDim2.fromOffset(180, 180),
+		BackgroundTransparency = 1,
+	})
+	tween:Play()
+	tween.Completed:Connect(function()
+		ripple:Destroy()
+	end)
+end
+
+local function attachBounce(button, scaleObj)
+	button.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			TweenService:Create(scaleObj, TweenInfo.new(0.1, Enum.EasingStyle.Quad), { Scale = 0.93 }):Play()
+		end
+	end)
+	button.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			TweenService:Create(scaleObj, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+		end
+	end)
+end
+
+--// =========================================================================
+--// 3-PANE WORKSPACE
+--// =========================================================================
+local Workspace = Instance.new("Frame")
+Workspace.Name = "Workspace"
+Workspace.Size = UDim2.new(1, -16, 1, -52)
+Workspace.Position = UDim2.fromOffset(8, 47)
+Workspace.BackgroundTransparency = 1
+Workspace.ZIndex = 11
+Workspace.Parent = MainCard
+
+--// PANE 1 (LEFT): PRESETS SIDEBAR
+local Sidebar = Instance.new("Frame")
+Sidebar.Name = "Sidebar"
+Sidebar.Size = UDim2.new(0, 134, 1, 0)
+Sidebar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+Sidebar.ZIndex = 12
+Sidebar.Parent = Workspace
+
+local SideCorner = Instance.new("UICorner")
+SideCorner.CornerRadius = UDim.new(0, 12)
+SideCorner.Parent = Sidebar
+
+local SideGrad = Instance.new("UIGradient")
+SideGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 35, 58)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(22, 26, 45)),
+})
+SideGrad.Rotation = 90
+SideGrad.Parent = Sidebar
+
+local SideStroke = Instance.new("UIStroke")
+SideStroke.Thickness = 1.2
+SideStroke.Color = Color3.fromRGB(80, 96, 148)
+SideStroke.Transparency = 0.35
+SideStroke.Parent = Sidebar
+
+local SideHeader = Instance.new("Frame")
+SideHeader.Size = UDim2.new(1, 0, 0, 26)
+SideHeader.BackgroundTransparency = 1
+SideHeader.ZIndex = 13
+SideHeader.Parent = Sidebar
+
+local SideTitle = Instance.new("TextLabel")
+SideTitle.Size = UDim2.new(1, -34, 1, 0)
+SideTitle.Position = UDim2.fromOffset(10, 0)
+SideTitle.BackgroundTransparency = 1
+SideTitle.Text = "◈ PRESETS"
+SideTitle.Font = Enum.Font.GothamBold
+SideTitle.TextSize = 10.5
+SideTitle.TextColor3 = Color3.fromRGB(165, 190, 242)
+SideTitle.TextXAlignment = Enum.TextXAlignment.Left
+SideTitle.ZIndex = 14
+SideTitle.Parent = SideHeader
+
+local AddPresetBtn = Instance.new("TextButton")
+AddPresetBtn.Size = UDim2.fromOffset(20, 18)
+AddPresetBtn.Position = UDim2.new(1, -6, 0.5, 0)
+AddPresetBtn.AnchorPoint = Vector2.new(1, 0.5)
+AddPresetBtn.BackgroundColor3 = Color3.fromRGB(60, 138, 255)
+AddPresetBtn.Text = "+"
+AddPresetBtn.Font = Enum.Font.GothamBold
+AddPresetBtn.TextSize = 13
+AddPresetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+AddPresetBtn.AutoButtonColor = false
+AddPresetBtn.ZIndex = 14
+AddPresetBtn.Parent = SideHeader
+
+local AddCorner = Instance.new("UICorner")
+AddCorner.CornerRadius = UDim.new(0, 6)
+AddCorner.Parent = AddPresetBtn
+
+local PresetList = Instance.new("ScrollingFrame")
+PresetList.Size = UDim2.new(1, -10, 1, -30)
+PresetList.Position = UDim2.fromOffset(5, 26)
+PresetList.BackgroundTransparency = 1
+PresetList.ScrollBarThickness = 2
+PresetList.ScrollBarImageColor3 = Color3.fromRGB(100, 150, 255)
+PresetList.CanvasSize = UDim2.fromOffset(0, 0)
+PresetList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+PresetList.BorderSizePixel = 0
+PresetList.ZIndex = 13
+PresetList.Parent = Sidebar
+
+local PresetLayout = Instance.new("UIListLayout")
+PresetLayout.Padding = UDim.new(0, 5)
+PresetLayout.SortOrder = Enum.SortOrder.LayoutOrder
+PresetLayout.Parent = PresetList
+
+--// PANE 2 (TOP RIGHT): LINE-NUMBERED SCRIPT EDITOR
+local RightColumn = Instance.new("Frame")
+RightColumn.Name = "RightColumn"
+RightColumn.Size = UDim2.new(1, -142, 1, 0)
+RightColumn.Position = UDim2.fromOffset(142, 0)
+RightColumn.BackgroundTransparency = 1
+RightColumn.ZIndex = 11
+RightColumn.Parent = Workspace
+
+local EditorContainer = Instance.new("Frame")
+EditorContainer.Name = "EditorContainer"
+EditorContainer.Size = UDim2.new(1, 0, 0.54, -4)
+EditorContainer.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+EditorContainer.ClipsDescendants = true
+EditorContainer.ZIndex = 12
+EditorContainer.Parent = RightColumn
+
+local EditorCorner = Instance.new("UICorner")
+EditorCorner.CornerRadius = UDim.new(0, 12)
+EditorCorner.Parent = EditorContainer
+
+local EditorGrad = Instance.new("UIGradient")
+EditorGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(15, 18, 30)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(21, 25, 42)),
+})
+EditorGrad.Rotation = 90
+EditorGrad.Parent = EditorContainer
+
+local EditorStroke = Instance.new("UIStroke")
+EditorStroke.Thickness = 1.2
+EditorStroke.Color = Color3.fromRGB(85, 102, 158)
+EditorStroke.Transparency = 0.35
+EditorStroke.Parent = EditorContainer
+
+local LineNumbers = Instance.new("TextLabel")
+LineNumbers.Size = UDim2.new(0, 26, 1, -12)
+LineNumbers.Position = UDim2.fromOffset(4, 6)
+LineNumbers.BackgroundTransparency = 1
+LineNumbers.Text = "1\n2\n3\n4"
+LineNumbers.Font = Enum.Font.Code
+LineNumbers.TextSize = 11
+LineNumbers.TextColor3 = Color3.fromRGB(110, 128, 172)
+LineNumbers.TextYAlignment = Enum.TextYAlignment.Top
+LineNumbers.ZIndex = 13
+LineNumbers.Parent = EditorContainer
+
+local ScriptBox = Instance.new("TextBox")
+ScriptBox.Name = "ScriptBox"
+ScriptBox.Size = UDim2.new(1, -34, 1, -12)
+ScriptBox.Position = UDim2.fromOffset(30, 6)
+ScriptBox.BackgroundTransparency = 1
+ScriptBox.Text = Presets[1].Code
+ScriptBox.PlaceholderText = "Write script or payload..."
+ScriptBox.PlaceholderColor3 = Color3.fromRGB(120, 132, 168)
+ScriptBox.Font = Enum.Font.Code
+ScriptBox.TextSize = 11
+ScriptBox.TextColor3 = Color3.fromRGB(228, 236, 255)
+ScriptBox.TextXAlignment = Enum.TextXAlignment.Left
+ScriptBox.TextYAlignment = Enum.TextYAlignment.Top
+ScriptBox.MultiLine = true
+ScriptBox.ClearTextOnFocus = false
+ScriptBox.TextWrapped = TextWrappedEnabled
+ScriptBox.ZIndex = 13
+ScriptBox.Parent = EditorContainer
+
+local function updateLineNumbers()
+	local _, count = string.gsub(ScriptBox.Text, "\n", "")
+	local lines = {}
+	for i = 1, math.max(1, count + 1) do
+		lines[i] = tostring(i)
+	end
+	LineNumbers.Text = table.concat(lines, "\n")
+end
+
+ScriptBox:GetPropertyChangedSignal("Text"):Connect(updateLineNumbers)
+updateLineNumbers()
+
+ScriptBox.Focused:Connect(function()
+	TweenService:Create(EditorStroke, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+		Color = Color3.fromRGB(92, 185, 255),
+		Thickness = 1.8,
+		Transparency = 0.05,
+	}):Play()
+end)
+
+ScriptBox.FocusLost:Connect(function()
+	TweenService:Create(EditorStroke, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {
+		Color = Color3.fromRGB(85, 102, 158),
+		Thickness = 1.2,
+		Transparency = 0.35,
+	}):Play()
+end)
+
+--// PANE 3 (BOTTOM RIGHT): 3x3 ACTION BUTTON GRID
+local ButtonGridFrame = Instance.new("Frame")
+ButtonGridFrame.Name = "ButtonGridFrame"
+ButtonGridFrame.Size = UDim2.new(1, 0, 0.46, -2)
+ButtonGridFrame.Position = UDim2.new(0, 0, 0.54, 2)
+ButtonGridFrame.BackgroundTransparency = 1
+ButtonGridFrame.ZIndex = 12
+ButtonGridFrame.Parent = RightColumn
+
+local ButtonGrid = Instance.new("UIGridLayout")
+ButtonGrid.CellSize = UDim2.new(0.318, 0, 0.30, 0)
+ButtonGrid.CellPadding = UDim2.new(0.023, 0, 0.05, 0)
+ButtonGrid.SortOrder = Enum.SortOrder.LayoutOrder
+ButtonGrid.Parent = ButtonGridFrame
+
+local function createGridButton(order, iconText, labelText, c1, c2, onClick)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromScale(1, 1)
+	btn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Text = ""
+	btn.AutoButtonColor = false
+	btn.ClipsDescendants = true
+	btn.LayoutOrder = order
+	btn.ZIndex = 13
+	btn.Parent = ButtonGridFrame
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 7)
+	corner.Parent = btn
+
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, c1),
+		ColorSequenceKeypoint.new(1, c2),
+	})
+	grad.Rotation = 25
+	grad.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1
+	stroke.Color = Color3.fromRGB(150, 185, 255)
+	stroke.Transparency = 0.45
+	stroke.Parent = btn
+
+	local scale = Instance.new("UIScale")
+	scale.Scale = 1
+	scale.Parent = btn
+	attachBounce(btn, scale)
+
+	local accentBar = Instance.new("Frame")
+	accentBar.Size = UDim2.new(0, 3, 0.65, 0)
+	accentBar.Position = UDim2.new(0, 3, 0.5, 0)
+	accentBar.AnchorPoint = Vector2.new(0, 0.5)
+	accentBar.BackgroundColor3 = Color3.fromRGB(145, 210, 255)
+	accentBar.BorderSizePixel = 0
+	accentBar.ZIndex = 14
+	accentBar.Parent = btn
+
+	local barCorner = Instance.new("UICorner")
+	barCorner.CornerRadius = UDim.new(1, 0)
+	barCorner.Parent = accentBar
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -10, 1, 0)
+	lbl.Position = UDim2.fromOffset(9, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = iconText .. " " .. labelText
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 9.5
+	lbl.TextColor3 = Color3.fromRGB(245, 248, 255)
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 14
+	lbl.Parent = btn
+
+	btn.MouseButton1Click:Connect(function()
+		playRipple(btn)
+		onClick(lbl)
+	end)
+
+	return btn, lbl
+end
+
+--// Sidebar Refresh Function
+local function renderPresets()
+	for _, child in ipairs(PresetList:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+
+	for idx, preset in ipairs(Presets) do
+		local isSelected = (idx == SelectedIndex)
+		local item = Instance.new("TextButton")
+		item.Size = UDim2.new(1, -2, 0, 26)
+		item.BackgroundColor3 = isSelected and Color3.fromRGB(54, 98, 185) or Color3.fromRGB(36, 42, 68)
+		item.Text = ""
+		item.AutoButtonColor = false
+		item.ClipsDescendants = true
+		item.LayoutOrder = idx
+		item.ZIndex = 14
+		item.Parent = PresetList
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 7)
+		corner.Parent = item
+
+		local bar = Instance.new("Frame")
+		bar.Size = UDim2.new(0, 3, 0.7, 0)
+		bar.Position = UDim2.new(0, 3, 0.5, 0)
+		bar.AnchorPoint = Vector2.new(0, 0.5)
+		bar.BackgroundColor3 = isSelected and Color3.fromRGB(95, 225, 255) or Color3.fromRGB(95, 110, 160)
+		bar.BorderSizePixel = 0
+		bar.ZIndex = 15
+		bar.Parent = item
+
+		local barCorner = Instance.new("UICorner")
+		barCorner.CornerRadius = UDim.new(1, 0)
+		barCorner.Parent = bar
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.Size = UDim2.new(1, -14, 1, 0)
+		nameLbl.Position = UDim2.fromOffset(10, 0)
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.Text = preset.Name
+		nameLbl.Font = Enum.Font.GothamBold
+		nameLbl.TextSize = 10.5
+		nameLbl.TextColor3 = isSelected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(205, 215, 245)
+		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		nameLbl.ZIndex = 15
+		nameLbl.Parent = item
+
+		item.MouseButton1Click:Connect(function()
+			playRipple(item)
+			SelectedIndex = idx
+			ScriptBox.Text = preset.Code
+			renderPresets()
+		end)
+	end
+end
+
+renderPresets()
+
+AddPresetBtn.MouseButton1Click:Connect(function()
+	local newIdx = #Presets + 1
+	table.insert(Presets, {
+		Name = "Preset " .. tostring(newIdx),
+		Code = ScriptBox.Text,
+	})
+	SelectedIndex = newIdx
+	renderPresets()
+end)
+
+--// =========================================================================
+--// 9 GRID ACTION BUTTONS
+--// =========================================================================
+local darkA, darkB = Color3.fromRGB(48, 56, 94), Color3.fromRGB(34, 40, 68)
+local blueA, blueB = Color3.fromRGB(58, 128, 242), Color3.fromRGB(40, 168, 225)
+
+createGridButton(1, "⎘", "Copy Code", darkA, darkB, function(lbl)
+	local copied = false
+	if typeof(setclipboard) == "function" then
+		copied = pcall(setclipboard, ScriptBox.Text)
+	elseif typeof(toclipboard) == "function" then
+		copied = pcall(toclipboard, ScriptBox.Text)
+	end
+	lbl.Text = copied and "✓ Copied!" or "! No Clip"
+	task.delay(1, function()
+		if lbl and lbl.Parent then lbl.Text = "⎘ Copy Code" end
+	end)
+end)
+
+createGridButton(2, "▶", "Trigger", blueA, blueB, function(lbl)
+	local ok = triggerConfiguredRemote(ScriptBox.Text)
+	lbl.Text = ok and "✓ Sent!" or "! Missing"
+	task.delay(1, function()
+		if lbl and lbl.Parent then lbl.Text = "▶ Trigger" end
+	end)
+end)
+
+createGridButton(3, "💾", "Save Slot", darkA, darkB, function(lbl)
+	if Presets[SelectedIndex] then
+		Presets[SelectedIndex].Code = ScriptBox.Text
+		lbl.Text = "✓ Saved!"
+		task.delay(1, function()
+			if lbl and lbl.Parent then lbl.Text = "💾 Save Slot" end
+		end)
+	end
+end)
+
+createGridButton(4, "+", "New Slot", darkA, darkB, function()
+	local newIdx = #Presets + 1
+	table.insert(Presets, { Name = "Preset " .. tostring(newIdx), Code = ScriptBox.Text })
+	SelectedIndex = newIdx
+	renderPresets()
+end)
+
+createGridButton(5, "⧉", "Duplicate", darkA, darkB, function()
+	local current = Presets[SelectedIndex]
+	if current then
+		table.insert(Presets, { Name = current.Name .. " Copy", Code = ScriptBox.Text })
+		SelectedIndex = #Presets
+		renderPresets()
+	end
+end)
+
+createGridButton(6, "⌫", "Clear Text", darkA, darkB, function()
+	ScriptBox.Text = ""
+end)
+
+createGridButton(7, "↩", "Wrap: ON", darkA, darkB, function(lbl)
+	TextWrappedEnabled = not TextWrappedEnabled
+	ScriptBox.TextWrapped = TextWrappedEnabled
+	lbl.Text = TextWrappedEnabled and "↩ Wrap: ON" or "↩ Wrap: OFF"
+end)
+
+createGridButton(8, "↺", "Reset", darkA, darkB, function()
+	if Presets[SelectedIndex] then
+		ScriptBox.Text = Presets[SelectedIndex].Code
+	end
+end)
+
+createGridButton(9, "✕", "Del Slot", Color3.fromRGB(130, 48, 68), Color3.fromRGB(92, 34, 52), function()
+	if #Presets > 1 then
+		table.remove(Presets, SelectedIndex)
+		SelectedIndex = math.clamp(SelectedIndex, 1, #Presets)
+		ScriptBox.Text = Presets[SelectedIndex].Code
+		renderPresets()
+	end
+end)
+
+--// =========================================================================
+--// AMBIENT ANIMATIONS & OPEN / CLOSE
+--// =========================================================================
+local ambientConn
+ambientConn = RunService.RenderStepped:Connect(function(dt)
+	if not ScreenGui or not ScreenGui.Parent then
+		if ambientConn then ambientConn:Disconnect() end
+		return
+	end
+	StrokeGradient.Rotation = (StrokeGradient.Rotation + dt * 45) % 360
+	PillIcon.Rotation = (PillIcon.Rotation + dt * 25) % 360
+end)
+
+task.spawn(function()
+	while ScreenGui and ScreenGui.Parent do
+		TweenService:Create(BadgeScale, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { Scale = 1.08 }):Play()
+		task.wait(1.2)
+		if not ScreenGui or not ScreenGui.Parent then break end
+		TweenService:Create(BadgeScale, TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { Scale = 1.0 }):Play()
+		task.wait(1.2)
+	end
+end)
+
+local isAnimating = false
+
+local function setGuiOpen(openState)
+	if isAnimating or State.IsOpen == openState then return end
+	isAnimating = true
+	State.IsOpen = openState
+
+	local targetScale = getTargetWindowScale()
+
+	if openState then
+		MainWrapper.Visible = true
+		WindowScale.Scale = targetScale * 0.84
+		MainCard.GroupTransparency = 1
+		ShadowFrame.BackgroundTransparency = 1
+		CardStroke.Transparency = 1
+
+		local t1 = TweenService:Create(WindowScale, TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = targetScale })
+		local t2 = TweenService:Create(MainCard, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { GroupTransparency = 0 })
+		local t3 = TweenService:Create(ShadowFrame, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.45 })
+		local t4 = TweenService:Create(CardStroke, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Transparency = 0.2 })
+		t1:Play(); t2:Play(); t3:Play(); t4:Play()
+		t1.Completed:Wait()
+	else
+		local t1 = TweenService:Create(WindowScale, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = targetScale * 0.86 })
+		local t2 = TweenService:Create(MainCard, TweenInfo.new(0.20, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { GroupTransparency = 1 })
+		local t3 = TweenService:Create(ShadowFrame, TweenInfo.new(0.20, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { BackgroundTransparency = 1 })
+		local t4 = TweenService:Create(CardStroke, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Transparency = 1 })
+		t1:Play(); t2:Play(); t3:Play(); t4:Play()
+		t1.Completed:Wait()
+		MainWrapper.Visible = false
+	end
+
+	isAnimating = false
+end
+
+CloseBtn.MouseButton1Click:Connect(function()
+	setGuiOpen(false)
+end)
+
+FloatingBtn.MouseButton1Click:Connect(function()
+	TweenService:Create(PillScale, TweenInfo.new(0.1, Enum.EasingStyle.Quad), { Scale = 0.92 }):Play()
+	task.delay(0.1, function()
+		TweenService:Create(PillScale, TweenInfo.new(0.16, Enum.EasingStyle.Back), { Scale = 1 }):Play()
+	end)
+	setGuiOpen(not State.IsOpen)
+end)
+
+local function makeDraggable(handle, target)
+	local dragging = false
+	local dragStart, startPos
+
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+makeDraggable(Header, MainWrapper)
+makeDraggable(FloatingBtn, FloatingBtn)
+
+local initialScale = getTargetWindowScale()
+WindowScale.Scale = initialScale * 0.84
+MainCard.GroupTransparency = 1
+ShadowFrame.BackgroundTransparency = 1
+CardStroke.Transparency = 1
+task.defer(function()
+	TweenService:Create(WindowScale, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = initialScale }):Play()
+	TweenService:Create(MainCard, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { GroupTransparency = 0 }):Play()
+	TweenService:Create(ShadowFrame, TweenInfo.new(0.30, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.45 }):Play()
+	TweenService:Create(CardStroke, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Transparency = 0.2 }):Play()
+end)
